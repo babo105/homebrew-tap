@@ -1,0 +1,78 @@
+# Follows the releases of Hortobágy Commander. A new version gets into the formula only after it was installed and
+# tested on a Mac. "Run workflow" does it at once.
+name: Update
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency: update
+
+env:
+  FORMULA: Formula/hortobagy-commander.rb
+  SOURCE: babo105/hortobagy-commander
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api "repos/$SOURCE/releases/latest" --jq .tag_name | sed 's/^v//')
+          echo "$version" | grep -Eqx '[0-9]+(\.[0-9]+)+[a-z]?' || { echo "::error::Strange version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          grep -q "version \"$version\"" "$FORMULA" || echo "new=true" >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: check
+    if: needs.check.outputs.new == 'true' || github.event_name != 'schedule'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Write the latest version into the formula
+        run: |
+          file="hortobagy-commander-$VERSION-macos-universal.zip"
+          url="https://github.com/$SOURCE/releases/download/v$VERSION"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$url/$file"
+          curl -fsSLO "$url/SHA256SUMS.txt"
+          grep " $file\$" SHA256SUMS.txt | shasum -a 256 -c -
+          sha=$(shasum -a 256 "$file" | cut -d ' ' -f 1)
+          cd "$GITHUB_WORKSPACE"
+          sed -i '' -e "s|^  url .*|  url \"$url/$file\"|" -e "s|^  version .*|  version \"$VERSION\"|" \
+            -e "s|^  sha256 .*|  sha256 \"$sha\"|" "$FORMULA"
+          git diff
+      - name: Install and test it as a user would
+        run: |
+          brew tap-new --no-git local/try
+          cp "$FORMULA" "$(brew --repository local/try)/Formula/"
+          brew trust local/try || true
+          brew style local/try
+          brew install --formula local/try/hortobagy-commander
+          brew test local/try/hortobagy-commander
+          hc --version
+      - name: Keep the new version
+        run: |
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "hortobagy-commander $VERSION"
+          git push
